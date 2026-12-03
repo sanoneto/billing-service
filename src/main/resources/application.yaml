@@ -1,6 +1,32 @@
 server:
   port: ${SERVER_PORT:8084}
 
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      show-components: never
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState
+  health:
+    diskspace:
+      enabled: false
+    db:
+      enabled: false
+    rabbit:
+      enabled: false
+    redis:
+      enabled: false
+
 spring:
   application:
     name: billing-service
@@ -28,19 +54,3 @@ stripe:
   webhook-secret: ${STRIPE_WEBHOOK_SECRET:whsec_G8fks0xLp74bXvtmjjqipdnEzSodCplm}
   success-url: ${URL_FRONT_END:http://localhost:5173}/subscricao/sucesso?session_id={CHECKOUT_SESSION_ID}
   cancel-url: ${URL_FRONT_END:http://localhost:5173}/subscricao/cancelado
-
-management:
-  endpoints:
-    web:
-      exposure:
-        include: health,info,metrics,prometheus,env,beans
-  endpoint:
-    health:
-      show-details: always
-  health:
-    mail:
-      enabled: false
-    redis:
-      enabled: false
-    db:
-      enabled: true
