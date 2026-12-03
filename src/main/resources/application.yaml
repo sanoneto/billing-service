@@ -1,0 +1,30 @@
+server:
+  port: ${SERVER_PORT:8084}
+
+spring:
+  application:
+    name: billing-service
+
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/horas_db}
+    username: ${SPRING_DATASOURCE_USERNAME:horas_user}
+    password: ${SPRING_DATASOURCE_PASSWORD:horas_pass}
+    driver-class-name: ${SPRING_DATASOURCE_DRIVER:org.postgresql.Driver}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: update
+    properties:
+      hibernate:
+        default_schema: billing
+  rabbitmq:
+    host: ${SPRING_RABBITMQ_HOST:localhost}
+    port: ${SPRING_RABBITMQ_PORT:5672}
+    username: ${SPRING_RABBITMQ_USERNAME:guest}
+    password: ${SPRING_RABBITMQ_PASSWORD:guest}
+
+stripe:
+  secret-key: ${STRIPE_SECRET_KEY:sk_test_51UfKYjFPTmqheqDBoCl9Rs8GAiORBvO2yZcYe1FOLdqHEPvKmhKRP2rGclQMxgwOWByK7KbkUjhohItSSX3CGUps00YonCIDi5}
+  webhook-secret: ${STRIPE_WEBHOOK_SECRET:whsec_G8fks0xLp74bXvtmjjqipdnEzSodCplm}
+  success-url: ${URL_FRONT_END:http://localhost:5173}/subscricao/sucesso?session_id={CHECKOUT_SESSION_ID}
+  cancel-url: ${URL_FRONT_END:http://localhost:5173}/subscricao/cancelado
