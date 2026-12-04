@@ -101,7 +101,13 @@ public class BillingController {
         if (isAdmin) {
             return;
         }
-        if (authUserId != null && !authUserId.equals(targetUserPublicId)) {
+        if (authUserId == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.UNAUTHORIZED,
+                    "Utilizador não autenticado."
+            );
+        }
+        if (!authUserId.equals(targetUserPublicId)) {
             throw new ResponseStatusException(
                     HttpStatus.FORBIDDEN,
                     "Sem permissão para gerir subscrições de outro utilizador."
