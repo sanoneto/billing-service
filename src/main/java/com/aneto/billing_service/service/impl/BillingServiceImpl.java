@@ -1,6 +1,7 @@
 package com.aneto.billing_service.service.impl;
 
 import com.aneto.billing_service.config.RabbitMQConfig;
+import com.aneto.billing_service.config.StripePriceProperties;
 import com.aneto.billing_service.dto.EmailQueuePayload;
 import com.aneto.billing_service.dto.request.CreateCheckoutRequest;
 import com.aneto.billing_service.dto.response.CheckoutSessionResponse;
@@ -20,6 +21,7 @@ import com.stripe.model.*;
 import com.stripe.model.checkout.Session;
 import com.stripe.net.Webhook;
 import com.stripe.param.CustomerCreateParams;
+import com.stripe.param.SubscriptionUpdateParams;
 import com.stripe.param.checkout.SessionCreateParams;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
@@ -29,7 +31,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import com.stripe.param.SubscriptionUpdateParams;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -47,6 +48,7 @@ public class BillingServiceImpl implements BillingService {
     private final SubscriptionRepository subscriptionRepository;
     private final PaymentHistoryRepository paymentHistoryRepository;
     private final RabbitTemplate rabbitTemplate;
+    private final StripePriceProperties stripePriceProperties;
 
     @Value("${stripe.secret-key}")
     private String stripeSecretKey;
@@ -71,9 +73,16 @@ public class BillingServiceImpl implements BillingService {
     @Override
     @Transactional
     public CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request) throws StripeException {
-        String moduleCode = (request.planCode() != null && !request.planCode().isBlank())
-                ? request.planCode()
+        String normalizedPlanCode = (request.planCode() != null && !request.planCode().isBlank())
+                ? request.planCode().trim().toUpperCase()
                 : "PROACT_ALL_IN_ONE";
+
+        String rawModuleCode = request.effectiveModuleCode();
+        String moduleCode = (rawModuleCode != null && !rawModuleCode.isBlank())
+                ? rawModuleCode.trim().toUpperCase()
+                : normalizedPlanCode;
+
+        String effectivePriceId = resolveEffectivePriceId(request.priceId(), moduleCode, normalizedPlanCode);
 
         List<Subscription> existingSubs = subscriptionRepository.findAllByUserPublicId(request.userPublicId());
 
@@ -99,9 +108,9 @@ public class BillingServiceImpl implements BillingService {
                 .userPublicId(request.userPublicId())
                 .username(request.username())
                 .userEmail(request.userEmail())
-                .planCode(request.planCode())
+                .planCode(normalizedPlanCode)
                 .moduleCode(moduleCode)
-                .stripePriceId(request.priceId())
+                .stripePriceId(effectivePriceId)
                 .stripeCustomerId(customerId)
                 .status(SubscriptionStatus.INCOMPLETE)
                 .build();
@@ -117,31 +126,53 @@ public class BillingServiceImpl implements BillingService {
                 .setClientReferenceId(request.userPublicId().toString())
                 .putMetadata("userPublicId", request.userPublicId().toString())
                 .putMetadata("username", request.username())
-                .putMetadata("planCode", request.planCode())
+                .putMetadata("planCode", normalizedPlanCode)
                 .putMetadata("moduleCode", moduleCode)
                 .putMetadata("localSubscriptionId", localSubId)
                 .setSubscriptionData(
                         SessionCreateParams.SubscriptionData.builder()
                                 .putMetadata("userPublicId", request.userPublicId().toString())
                                 .putMetadata("username", request.username())
-                                .putMetadata("planCode", request.planCode())
+                                .putMetadata("planCode", normalizedPlanCode)
                                 .putMetadata("moduleCode", moduleCode)
                                 .putMetadata("localSubscriptionId", localSubId)
                                 .build()
                 )
                 .addLineItem(
                         SessionCreateParams.LineItem.builder()
-                                .setPrice(request.priceId())
+                                .setPrice(effectivePriceId)
                                 .setQuantity(1L)
                                 .build()
                 )
                 .build();
 
         Session session = Session.create(params);
-        log.info("Sessão Stripe Checkout criada [{}] para utilizador {} (módulo {})",
-                session.getId(), request.username(), moduleCode);
+        log.info("Sessão Stripe Checkout criada [{}] para utilizador {} (plano={}, módulo={}, priceId={})",
+                session.getId(), request.username(), normalizedPlanCode, moduleCode, effectivePriceId);
 
         return new CheckoutSessionResponse(session.getId(), session.getUrl());
+    }
+
+    private String resolveEffectivePriceId(String requestedPriceId, String moduleCode, String normalizedPlanCode) {
+        if (requestedPriceId != null && !requestedPriceId.isBlank() && !requestedPriceId.contains("xxxx")) {
+            return requestedPriceId.trim();
+        }
+
+        Map<String, String> configuredPrices = stripePriceProperties.getPrices();
+        if (configuredPrices != null) {
+            for (String key : List.of(moduleCode, normalizedPlanCode)) {
+                String mapped = configuredPrices.get(key);
+                if (mapped != null && !mapped.isBlank() && !mapped.contains("xxxx")) {
+                    log.info("PriceId resolvido via configuração interna para chave={}: {}", key, mapped);
+                    return mapped.trim();
+                }
+            }
+        }
+
+        throw new IllegalArgumentException(
+                "Nenhum priceId válido informado ou configurado para planCode="
+                        + normalizedPlanCode + " / moduleCode=" + moduleCode
+        );
     }
 
     @Override
