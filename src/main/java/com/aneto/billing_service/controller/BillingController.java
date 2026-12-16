@@ -28,20 +28,19 @@ public class BillingController {
 
     @PostMapping("/checkout")
     public ResponseEntity<CheckoutSessionResponse> createCheckout(
-            @RequestBody @Valid CreateCheckoutRequest request
+            @RequestBody @Valid CreateCheckoutRequest request, Authentication authentication
     ) throws StripeException {
+        requireAccess(request.userPublicId(), authentication);
         return ResponseEntity.ok(billingService.createCheckoutSession(request));
     }
 
     @PostMapping("/portal/{userPublicId}")
     public ResponseEntity<?> createPortal(
             @PathVariable UUID userPublicId,
-            @RequestHeader(value = "X-User-Public-Id", required = false) String headerUserId,
-            @RequestHeader(value = "X-User-Role", required = false) String headerRole,
             Authentication authentication
     ) throws StripeException {
-        UUID authUserId = resolveAuthenticatedUserId(authentication, headerUserId);
-        String authRole = resolveAuthenticatedRole(authentication, headerRole);
+        UUID authUserId = account(authentication);
+        String authRole = role(authentication);
         enforceOwnerOrAdmin(userPublicId, authUserId, authRole);
 
         String url = billingService.createCustomerPortalUrl(userPublicId);
@@ -53,12 +52,10 @@ public class BillingController {
             @PathVariable UUID userPublicId,
             @RequestParam(value = "subscriptionId", required = false) String stripeSubscriptionId,
             @RequestParam(value = "immediate", defaultValue = "false") boolean immediate,
-            @RequestHeader(value = "X-User-Public-Id", required = false) String headerUserId,
-            @RequestHeader(value = "X-User-Role", required = false) String headerRole,
             Authentication authentication
     ) throws StripeException {
-        UUID authUserId = resolveAuthenticatedUserId(authentication, headerUserId);
-        String authRole = resolveAuthenticatedRole(authentication, headerRole);
+        UUID authUserId = account(authentication);
+        String authRole = role(authentication);
         enforceOwnerOrAdmin(userPublicId, authUserId, authRole);
 
         return ResponseEntity.ok(
@@ -73,12 +70,14 @@ public class BillingController {
     }
 
     @GetMapping("/subscription/{userPublicId}")
-    public ResponseEntity<SubscriptionResponse> getSubscription(@PathVariable UUID userPublicId) {
+    public ResponseEntity<SubscriptionResponse> getSubscription(@PathVariable UUID userPublicId, Authentication authentication) {
+        requireAccess(userPublicId, authentication);
         return ResponseEntity.ok(billingService.getSubscriptionByUserPublicId(userPublicId));
     }
 
     @GetMapping("/payments/{userPublicId}")
-    public ResponseEntity<List<PaymentHistoryResponse>> getPayments(@PathVariable UUID userPublicId) {
+    public ResponseEntity<List<PaymentHistoryResponse>> getPayments(@PathVariable UUID userPublicId, Authentication authentication) {
+        requireAccess(userPublicId, authentication);
         return ResponseEntity.ok(billingService.getPaymentHistory(userPublicId));
     }
 
@@ -92,8 +91,8 @@ public class BillingController {
     }
 
     @PostMapping("/checkout/confirm")
-    public ResponseEntity<SubscriptionResponse> confirmCheckout(@RequestParam("sessionId") String sessionId) throws StripeException {
-        return ResponseEntity.ok(billingService.confirmCheckoutSession(sessionId));
+    public ResponseEntity<SubscriptionResponse> confirmCheckout(@RequestParam("sessionId") String sessionId, Authentication authentication) throws StripeException {
+        return ResponseEntity.ok(billingService.confirmCheckoutSession(sessionId, account(authentication)));
     }
 
     private void enforceOwnerOrAdmin(UUID targetUserPublicId, UUID authUserId, String authRole) {
@@ -115,50 +114,19 @@ public class BillingController {
         }
     }
 
-    private UUID resolveAuthenticatedUserId(Authentication authentication, String headerUserId) {
-        if (headerUserId != null && !headerUserId.isBlank()) {
-            try {
-                return UUID.fromString(headerUserId.trim());
-            } catch (IllegalArgumentException ignored) {
-            }
-        }
-
-        if (authentication != null) {
-            Object principal = authentication.getPrincipal();
-            if (principal instanceof UUID uuid) {
-                return uuid;
-            }
-            if (principal != null) {
-                try {
-                    return UUID.fromString(principal.toString().trim());
-                } catch (IllegalArgumentException ignored) {
-                }
-            }
-
-            String name = authentication.getName();
-            if (name != null && !name.isBlank()) {
-                try {
-                    return UUID.fromString(name.trim());
-                } catch (IllegalArgumentException ignored) {
-                }
-            }
-        }
-
-        return null;
+    private void requireAccess(UUID owner, Authentication actor) {
+        enforceOwnerOrAdmin(owner, account(actor), role(actor));
     }
 
-    private String resolveAuthenticatedRole(Authentication authentication, String headerRole) {
-        if (authentication != null && authentication.getAuthorities() != null) {
-            for (GrantedAuthority authority : authentication.getAuthorities()) {
-                String auth = authority.getAuthority();
-                if (auth != null && !auth.isBlank()) {
-                    return auth.replaceFirst("^ROLE_", "").toUpperCase();
-                }
-            }
-        }
-        if (headerRole != null && !headerRole.isBlank()) {
-            return headerRole.replaceFirst("^ROLE_", "").trim().toUpperCase();
-        }
-        return "USER";
+    private UUID account(Authentication actor) {
+        if (actor == null || !actor.isAuthenticated() || !(actor.getPrincipal() instanceof UUID id))
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
+        return id;
+    }
+
+    private String role(Authentication actor) {
+        return actor.getAuthorities().stream().map(GrantedAuthority::getAuthority)
+                .findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN))
+                .replaceFirst("^ROLE_", "");
     }
 }

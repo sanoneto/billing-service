@@ -42,5 +42,5 @@ public interface BillingService {
 
     void handleSubscriptionDeleted(String eventId, Subscription stripeSub);
 
-    SubscriptionResponse confirmCheckoutSession(String sessionId) throws StripeException;
+    SubscriptionResponse confirmCheckoutSession(String sessionId, UUID actor) throws StripeException;
 }
