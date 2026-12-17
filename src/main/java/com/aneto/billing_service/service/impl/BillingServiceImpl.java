@@ -644,12 +644,21 @@ public class BillingServiceImpl implements BillingService {
 
     @Override
     @Transactional
-    public SubscriptionResponse confirmCheckoutSession(String sessionId) throws StripeException {
+    public SubscriptionResponse confirmCheckoutSession(String sessionId, UUID actor) throws StripeException {
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId é obrigatório.");
         }
 
         Session session = Session.retrieve(sessionId);
+        Map<String, String> metadata = session.getMetadata();
+        String userPublicIdStr = metadata != null
+                ? firstNonBlank(metadata.get("userPublicId"), session.getClientReferenceId())
+                : session.getClientReferenceId();
+
+        if (!actor.toString().equals(userPublicIdStr)
+                || (session.getClientReferenceId() != null && !actor.toString().equals(session.getClientReferenceId()))) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN);
+        }
         String paymentStatus = session.getPaymentStatus();
 
         if ("paid".equalsIgnoreCase(paymentStatus) || "no_payment_required".equalsIgnoreCase(paymentStatus)) {
@@ -657,16 +666,7 @@ public class BillingServiceImpl implements BillingService {
             handleCheckoutCompleted(syntheticEventId, session);
         }
 
-        Map<String, String> metadata = session.getMetadata();
-        String userPublicIdStr = metadata != null
-                ? firstNonBlank(metadata.get("userPublicId"), session.getClientReferenceId())
-                : session.getClientReferenceId();
-
-        if (userPublicIdStr != null && !userPublicIdStr.isBlank()) {
-            return getSubscriptionByUserPublicId(UUID.fromString(userPublicIdStr.trim()));
-        }
-
-        throw new IllegalStateException("Não foi possível identificar o userPublicId na sessão " + sessionId);
+        return getSubscriptionByUserPublicId(actor);
     }
 
     private String firstNonBlank(String... values) {
