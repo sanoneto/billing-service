@@ -285,12 +285,17 @@ public class BillingServiceImpl implements BillingService {
             throw new SecurityException("Assinatura Stripe inválida.");
         }
 
+        if (!java.util.Set.of("checkout.session.completed", "invoice.paid", "invoice.payment_failed",
+                "customer.subscription.updated", "customer.subscription.deleted").contains(event.getType())) return;
+        if (event.getId() == null || event.getId().isBlank()) throw new IllegalArgumentException("Evento sem ID");
+        if (subscriptionRepository.claimWebhook(event.getId()) == 0) return;
+
         EventDataObjectDeserializer deserializer = event.getDataObjectDeserializer();
         StripeObject stripeObject = deserializer.getObject().orElse(null);
 
         if (stripeObject == null) {
             log.warn("Evento Stripe {} ({}) sem objeto desserializável", event.getId(), event.getType());
-            return;
+            throw new IllegalStateException("Evento Stripe pendente de reconciliação");
         }
 
         switch (event.getType()) {
@@ -322,7 +327,7 @@ public class BillingServiceImpl implements BillingService {
         Subscription targetSub = resolveSubscriptionForCheckout(customerId, subscriptionId, moduleCode, localSubIdStr);
         if (targetSub == null) {
             log.warn("Checkout concluído para customerId {} sem subscrição local correspondente.", customerId);
-            return;
+            throw new IllegalStateException("Evento Stripe pendente de reconciliação");
         }
 
         if (eventId.equals(targetSub.getLastProcessedEventId())) {
@@ -366,7 +371,7 @@ public class BillingServiceImpl implements BillingService {
         Subscription sub = resolveSubscriptionByStripeSubIdOrLatest(customerSubs, invoiceSubId);
         if (sub == null) {
             log.warn("Invoice paga para customerId {} sem subscrição local.", customerId);
-            return;
+            throw new IllegalStateException("Evento Stripe pendente de reconciliação");
         }
 
         BigDecimal amount = invoice.getAmountPaid() != null
@@ -422,83 +427,80 @@ public class BillingServiceImpl implements BillingService {
         List<Subscription> customerSubs = subscriptionRepository.findAllByStripeCustomerId(customerId);
         Subscription sub = resolveSubscriptionByStripeSubIdOrLatest(customerSubs, invoiceSubId);
 
-        if (sub != null) {
-            BigDecimal amount = invoice.getAmountDue() != null
-                    ? BigDecimal.valueOf(invoice.getAmountDue()).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP)
-                    : BigDecimal.ZERO;
+        if (sub == null) throw new IllegalStateException("Subscrição pendente");
+        BigDecimal amount = invoice.getAmountDue() != null
+                ? BigDecimal.valueOf(invoice.getAmountDue()).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
 
-            String currency = invoice.getCurrency() != null ? invoice.getCurrency().toUpperCase() : "EUR";
+        String currency = invoice.getCurrency() != null ? invoice.getCurrency().toUpperCase() : "EUR";
 
-            PaymentHistory history = PaymentHistory.builder()
-                    .subscription(sub)
-                    .userPublicId(sub.getUserPublicId())
-                    .username(sub.getUsername())
-                    .stripeEventId(eventId)
-                    .stripeInvoiceId(invoice.getId())
-                    .planCode(sub.getPlanCode())
-                    .moduleCode(sub.getModuleCode())
-                    .amount(amount)
-                    .currency(currency)
-                    .status(PaymentStatus.FAILED)
-                    .description("Falha no pagamento da subscrição " + sub.getPlanCode())
-                    .hostedInvoiceUrl(invoice.getHostedInvoiceUrl())
-                    .build();
+        PaymentHistory history = PaymentHistory.builder()
+                .subscription(sub)
+                .userPublicId(sub.getUserPublicId())
+                .username(sub.getUsername())
+                .stripeEventId(eventId)
+                .stripeInvoiceId(invoice.getId())
+                .planCode(sub.getPlanCode())
+                .moduleCode(sub.getModuleCode())
+                .amount(amount)
+                .currency(currency)
+                .status(PaymentStatus.FAILED)
+                .description("Falha no pagamento da subscrição " + sub.getPlanCode())
+                .hostedInvoiceUrl(invoice.getHostedInvoiceUrl())
+                .build();
 
-            paymentHistoryRepository.save(history);
+        paymentHistoryRepository.save(history);
 
-            sub.setStatus(SubscriptionStatus.PAST_DUE);
-            sub.setLastProcessedEventId(eventId);
-            subscriptionRepository.save(sub);
+        sub.setStatus(SubscriptionStatus.PAST_DUE);
+        sub.setLastProcessedEventId(eventId);
+        subscriptionRepository.save(sub);
 
-            publishEmail(
-                    sub.getUsername(),
-                    sub.getUserEmail(),
-                    "Falha no Pagamento da Subscrição - ProAct",
-                    "Não foi possível processar o pagamento da sua subscrição. Aceda ao portal para atualizar o método de pagamento."
-            );
-        }
+        publishEmail(
+                sub.getUsername(),
+                sub.getUserEmail(),
+                "Falha no Pagamento da Subscrição - ProAct",
+                "Não foi possível processar o pagamento da sua subscrição. Aceda ao portal para atualizar o método de pagamento."
+        );
     }
 
     @Override
     public void handleSubscriptionUpdated(String eventId, com.stripe.model.Subscription stripeSub) {
-        subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).ifPresent(sub -> {
-            if (eventId.equals(sub.getLastProcessedEventId())) {
-                return;
-            }
+        Subscription sub = subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).orElseThrow();
+        if (eventId.equals(sub.getLastProcessedEventId())) {
+            return;
+        }
 
-            SubscriptionStatus mapped = mapStatus(stripeSub.getStatus());
-            sub.setStatus(mapped);
-            applyPeriodFromStripeModel(sub, stripeSub);
+        SubscriptionStatus mapped = mapStatus(stripeSub.getStatus());
+        sub.setStatus(mapped);
+        applyPeriodFromStripeModel(sub, stripeSub);
 
-            sub.setLastProcessedEventId(eventId);
-            subscriptionRepository.save(sub);
+        sub.setLastProcessedEventId(eventId);
+        subscriptionRepository.save(sub);
 
-            boolean active = isActiveStatus(sub);
-            publishModuleAccessEvent(sub, active);
-        });
+        boolean active = isActiveStatus(sub);
+        publishModuleAccessEvent(sub, active);
     }
 
     @Override
     public void handleSubscriptionDeleted(String eventId, com.stripe.model.Subscription stripeSub) {
-        subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).ifPresent(sub -> {
-            if (eventId.equals(sub.getLastProcessedEventId())) {
-                return;
-            }
+        Subscription sub = subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).orElseThrow();
+        if (eventId.equals(sub.getLastProcessedEventId())) {
+            return;
+        }
 
-            sub.setStatus(SubscriptionStatus.CANCELED);
-            sub.setCancelAtPeriodEnd(false);
-            sub.setLastProcessedEventId(eventId);
-            subscriptionRepository.save(sub);
+        sub.setStatus(SubscriptionStatus.CANCELED);
+        sub.setCancelAtPeriodEnd(false);
+        sub.setLastProcessedEventId(eventId);
+        subscriptionRepository.save(sub);
 
-            publishModuleAccessEvent(sub, false);
+        publishModuleAccessEvent(sub, false);
 
-            publishEmail(
-                    sub.getUsername(),
-                    sub.getUserEmail(),
-                    "Subscrição Cancelada - ProAct",
-                    "A sua subscrição foi cancelada. Pode reativar um plano a qualquer momento."
-            );
-        });
+        publishEmail(
+                sub.getUsername(),
+                sub.getUserEmail(),
+                "Subscrição Cancelada - ProAct",
+                "A sua subscrição foi cancelada. Pode reativar um plano a qualquer momento."
+        );
     }
 
     private void syncPeriodFromStripeSubscription(Subscription localSub, String stripeSubscriptionId) {
