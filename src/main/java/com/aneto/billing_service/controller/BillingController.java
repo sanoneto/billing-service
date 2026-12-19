@@ -5,6 +5,8 @@ import com.aneto.billing_service.dto.response.CheckoutSessionResponse;
 import com.aneto.billing_service.dto.response.PaymentHistoryResponse;
 import com.aneto.billing_service.dto.response.SubscriptionResponse;
 import com.aneto.billing_service.service.BillingService;
+import com.aneto.billing_service.service.DashboardBillingService;
+import com.aneto.billing_service.models.DashboardPlan;
 import com.stripe.exception.StripeException;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -25,6 +27,61 @@ import java.util.UUID;
 public class BillingController {
 
     private final BillingService billingService;
+    private final DashboardBillingService dashboardBilling;
+
+    @GetMapping("/dashboards")
+    public ResponseEntity<List<DashboardBillingService.CatalogueItem>> dashboards(
+            @RequestParam(required = false) UUID empresaId, Authentication authentication) {
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+                .body(dashboardBilling.catalogue(account(authentication), empresaId));
+    }
+
+    @PostMapping("/dashboards/checkout")
+    public CheckoutSessionResponse checkoutDashboards(@Valid @RequestBody DashboardCheckout request,
+                                                       Authentication authentication) throws StripeException {
+        return dashboardBilling.checkout(account(authentication), request.plano(), request.empresaId());
+    }
+
+    public record DashboardCheckout(@jakarta.validation.constraints.NotNull DashboardPlan plano, UUID empresaId) {}
+
+    @PostMapping("/dashboards/trial")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void startDashboardTrial(@Valid @RequestBody DashboardCheckout request, Authentication authentication) {
+        UUID actor = account(authentication);
+        dashboardBilling.startTrial(actor, request.plano(), request.empresaId(), actor);
+    }
+
+    @GetMapping("/dashboards/trial/admin/{userPublicId}/companies")
+    public ResponseEntity<List<DashboardBillingService.TrialCompany>> trialCompanies(
+            @PathVariable UUID userPublicId, Authentication authentication) {
+        requireAdmin(authentication);
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+                .body(dashboardBilling.trialCompanies(userPublicId));
+    }
+
+    @GetMapping("/dashboards/trial/admin/{userPublicId}")
+    public ResponseEntity<List<DashboardBillingService.CatalogueItem>> adminTrialPlans(
+            @PathVariable UUID userPublicId, @RequestParam(required = false) UUID empresaId, Authentication authentication) {
+        requireAdmin(authentication);
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+                .body(dashboardBilling.catalogue(userPublicId, empresaId));
+    }
+
+    @PostMapping("/dashboards/trial/admin/{userPublicId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void grantDashboardTrial(@PathVariable UUID userPublicId, @Valid @RequestBody DashboardCheckout request,
+                                    Authentication authentication) {
+        UUID admin = requireAdmin(authentication);
+        dashboardBilling.startTrial(userPublicId, request.plano(), request.empresaId(), admin);
+    }
+
+    private UUID requireAdmin(Authentication authentication) {
+        UUID actor = account(authentication);
+        if (authentication.getAuthorities().stream().map(GrantedAuthority::getAuthority)
+                .noneMatch(authority -> "ADMIN".equals(authority) || "ROLE_ADMIN".equals(authority)))
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        return actor;
+    }
 
     @PostMapping("/checkout")
     public ResponseEntity<CheckoutSessionResponse> createCheckout(

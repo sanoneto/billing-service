@@ -9,11 +9,13 @@ import com.aneto.billing_service.dto.response.PaymentHistoryResponse;
 import com.aneto.billing_service.dto.response.SubscriptionResponse;
 import com.aneto.billing_service.enums.PaymentStatus;
 import com.aneto.billing_service.enums.SubscriptionStatus;
+import com.aneto.billing_service.models.DashboardPlan;
 import com.aneto.billing_service.models.PaymentHistory;
 import com.aneto.billing_service.models.Subscription;
 import com.aneto.billing_service.repository.PaymentHistoryRepository;
 import com.aneto.billing_service.repository.SubscriptionRepository;
 import com.aneto.billing_service.service.BillingService;
+import com.aneto.billing_service.service.DashboardBillingService;
 import com.stripe.Stripe;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
@@ -49,6 +51,7 @@ public class BillingServiceImpl implements BillingService {
     private final PaymentHistoryRepository paymentHistoryRepository;
     private final RabbitTemplate rabbitTemplate;
     private final StripePriceProperties stripePriceProperties;
+    private final DashboardBillingService dashboardBilling;
 
     @Value("${stripe.secret-key}")
     private String stripeSecretKey;
@@ -73,6 +76,11 @@ public class BillingServiceImpl implements BillingService {
     @Override
     @Transactional
     public CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request, UUID actor) throws StripeException {
+        if (DashboardPlan.reserved(request.planCode()) || DashboardPlan.reserved(request.effectiveModuleCode())
+                || dashboardBilling.dashboardPrice(request.priceId())) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN,
+                    "Os planos de Dashboards usam o checkout próprio.");
+        }
         String normalizedPlanCode = CheckoutPricePolicy.code(request.planCode());
         String moduleCode = CheckoutPricePolicy.code(request.effectiveModuleCode());
         String effectivePriceId = CheckoutPricePolicy.authorize(
@@ -257,7 +265,8 @@ public class BillingServiceImpl implements BillingService {
         }
 
         if (!java.util.Set.of("checkout.session.completed", "invoice.paid", "invoice.payment_failed",
-                "customer.subscription.updated", "customer.subscription.deleted").contains(event.getType())) return;
+                "customer.subscription.updated", "customer.subscription.deleted",
+                "customer.subscription.created", "checkout.session.expired").contains(event.getType())) return;
         if (event.getId() == null || event.getId().isBlank()) throw new IllegalArgumentException("Evento sem ID");
         if (subscriptionRepository.claimWebhook(event.getId()) == 0) return;
 
@@ -269,6 +278,11 @@ public class BillingServiceImpl implements BillingService {
             throw new IllegalStateException("Evento Stripe pendente de reconciliação");
         }
 
+        try {
+            if (dashboardBilling.routeSubscriptionEvent(stripeObject)) return;
+        } catch (StripeException error) {
+            throw new IllegalStateException("Falha ao reconciliar o estado Stripe dos Dashboards.", error);
+        }
         switch (event.getType()) {
             case "checkout.session.completed" -> handleCheckoutCompleted(event.getId(), (Session) stripeObject);
             case "invoice.paid" -> handleInvoicePaid(event.getId(), (Invoice) stripeObject);
@@ -623,6 +637,9 @@ public class BillingServiceImpl implements BillingService {
         }
 
         Session session = Session.retrieve(sessionId);
+        if (dashboardBilling.dashboardSession(session)) {
+            throw new org.springframework.security.access.AccessDeniedException("Sessão de checkout incompatível.");
+        }
         Map<String, String> metadata = session.getMetadata();
         String userPublicIdStr = metadata != null
                 ? firstNonBlank(metadata.get("userPublicId"), session.getClientReferenceId())

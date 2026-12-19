@@ -1,6 +1,7 @@
 package com.aneto.billing_service.service.impl;
 
 import com.aneto.billing_service.repository.SubscriptionRepository;
+import com.aneto.billing_service.service.DashboardBillingService;
 import com.stripe.net.Webhook;
 import com.stripe.model.Event;
 import org.junit.jupiter.api.Test;
@@ -12,7 +13,7 @@ class WebhookReceiptTest {
     @Test void signedEventIsProcessedOnce() throws Exception {
         var repo = mock(SubscriptionRepository.class);
         var rabbit = mock(org.springframework.amqp.rabbit.core.RabbitTemplate.class);
-        var service = new BillingServiceImpl(repo, null, rabbit, null);
+        var service = new BillingServiceImpl(repo, null, rabbit, null, mock(DashboardBillingService.class));
         String secret = java.util.UUID.randomUUID().toString();
         ReflectionTestUtils.setField(service, "webhookSecret", secret);
         var sub = com.aneto.billing_service.models.Subscription.builder()
@@ -37,7 +38,7 @@ class WebhookReceiptTest {
 
     @Test void authenticateBeforeClaimAndIgnoreRedelivery() throws Exception {
         var repo = mock(SubscriptionRepository.class);
-        var service = new BillingServiceImpl(repo, null, null, null);
+        var service = new BillingServiceImpl(repo, null, null, null, mock(DashboardBillingService.class));
         ReflectionTestUtils.setField(service, "webhookSecret", "test");
         assertThrows(SecurityException.class, () -> service.handleWebhook("{}", "t=1,v1=bad"));
         verifyNoInteractions(repo);

@@ -5,6 +5,7 @@ import com.aneto.billing_service.controller.BillingController;
 import com.aneto.billing_service.dto.request.CreateCheckoutRequest;
 import com.aneto.billing_service.repository.SubscriptionRepository;
 import com.stripe.model.Price;
+import com.aneto.billing_service.service.DashboardBillingService;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
@@ -20,7 +21,13 @@ class CheckoutPricePolicyTest {
     private final UUID test = UUID.randomUUID(), other = UUID.randomUUID();
     private final StripePriceProperties cfg = new StripePriceProperties();
     private final SubscriptionRepository repo = mock(SubscriptionRepository.class);
-    private final BillingController api = new BillingController(new BillingServiceImpl(repo,null,null,cfg));
+    private final DashboardBillingService dashboard = mock(DashboardBillingService.class);
+    private final BillingController api = new BillingController(new BillingServiceImpl(repo,null,null,cfg,dashboard),dashboard);
+
+    @Test void dashboardPriceCannotBypassCompanyCheckout() {
+        when(dashboard.dashboardPrice("price_paid")).thenReturn(true);
+        denied(other, "USER", request(other, "PRO", "price_paid"));
+    }
 
     CheckoutPricePolicyTest() {
         cfg.getPrices().put("pro","price_paid");
