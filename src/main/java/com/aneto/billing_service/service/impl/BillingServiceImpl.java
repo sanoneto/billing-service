@@ -119,7 +119,7 @@ public class BillingServiceImpl implements BillingService {
         sub = subscriptionRepository.save(sub);
         String localSubId = sub.getId() != null ? sub.getId().toString() : "";
 
-        SessionCreateParams params = SessionCreateParams.builder()
+        var checkout = SessionCreateParams.builder()
                 .setMode(SessionCreateParams.Mode.SUBSCRIPTION)
                 .setCustomer(customerId)
                 .setSuccessUrl(successUrl)
@@ -144,10 +144,12 @@ public class BillingServiceImpl implements BillingService {
                                 .setPrice(effectivePriceId)
                                 .setQuantity(1L)
                                 .build()
-                )
-                .build();
+                );
+        if (effectivePriceId.equals(stripePriceProperties.getTestPriceId())) {
+            checkout.setPaymentMethodCollection(SessionCreateParams.PaymentMethodCollection.IF_REQUIRED);
+        }
 
-        Session session = Session.create(params);
+        Session session = Session.create(checkout.build());
         log.info("Sessão Stripe Checkout criada [{}] para utilizador {} (plano={}, módulo={}, priceId={})",
                 session.getId(), request.username(), normalizedPlanCode, moduleCode, effectivePriceId);
 

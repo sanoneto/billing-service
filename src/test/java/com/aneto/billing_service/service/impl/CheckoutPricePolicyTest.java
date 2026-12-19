@@ -5,6 +5,9 @@ import com.aneto.billing_service.controller.BillingController;
 import com.aneto.billing_service.dto.request.CreateCheckoutRequest;
 import com.aneto.billing_service.repository.SubscriptionRepository;
 import com.stripe.model.Price;
+import com.stripe.model.checkout.Session;
+import com.stripe.param.checkout.SessionCreateParams;
+import com.aneto.billing_service.models.Subscription;
 import com.aneto.billing_service.service.DashboardBillingService;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -44,6 +47,37 @@ class CheckoutPricePolicyTest {
         var auth = new UsernamePasswordAuthenticationToken(actor,null,List.of(new SimpleGrantedAuthority(role)));
         assertEquals(403,assertThrows(ResponseStatusException.class,()->api.createCheckout(body,auth)).getStatusCode().value());
         verifyNoInteractions(repo);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void onlyZeroCheckoutSkipsCard(boolean free) throws Exception {
+        UUID actor = free ? test : other;
+        String id = free ? "price_free" : "price_paid";
+        var existing = Subscription.builder().stripeCustomerId("cus_isolated").build();
+        when(repo.findAllByUserPublicId(actor)).thenReturn(List.of(existing));
+        when(repo.save(any(Subscription.class))).thenReturn(existing);
+        try (var prices = mockStatic(Price.class); var sessions = mockStatic(Session.class)) {
+            Price price = new Price();
+            price.setId(id);
+            price.setActive(true);
+            price.setBillingScheme("per_unit");
+            price.setCurrency("eur");
+            price.setUnitAmountDecimal(free ? BigDecimal.ZERO : BigDecimal.TEN);
+            price.setRecurring(new Price.Recurring());
+            price.getRecurring().setInterval("month");
+            price.getRecurring().setIntervalCount(1L);
+            price.getRecurring().setUsageType("licensed");
+            prices.when(() -> Price.retrieve(id)).thenReturn(price);
+            sessions.when(() -> Session.create(any(SessionCreateParams.class))).thenReturn(new Session());
+            new BillingServiceImpl(repo,null,null,cfg,dashboard)
+                    .createCheckoutSession(request(actor,null,id),actor);
+            var args = org.mockito.ArgumentCaptor.forClass(SessionCreateParams.class);
+            sessions.verify(() -> Session.create(args.capture()));
+            assertEquals(free ? SessionCreateParams.PaymentMethodCollection.IF_REQUIRED : null,
+                    args.getValue().getPaymentMethodCollection());
+            assertEquals(id,args.getValue().getLineItems().get(0).getPrice());
+        }
     }
 
     @Test void rejectsManipulatedRequestsBeforeStripe() {
