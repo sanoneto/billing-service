@@ -14,7 +14,7 @@ import java.util.UUID;
 
 public interface BillingService {
 
-    CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request) throws StripeException;
+    CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request, UUID actor) throws StripeException;
 
     String createCustomerPortalUrl(UUID userPublicId) throws StripeException;
 

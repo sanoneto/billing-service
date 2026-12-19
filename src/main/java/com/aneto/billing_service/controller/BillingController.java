@@ -31,7 +31,7 @@ public class BillingController {
             @RequestBody @Valid CreateCheckoutRequest request, Authentication authentication
     ) throws StripeException {
         requireAccess(request.userPublicId(), authentication);
-        return ResponseEntity.ok(billingService.createCheckoutSession(request));
+        return ResponseEntity.ok(billingService.createCheckoutSession(request, account(authentication)));
     }
 
     @PostMapping("/portal/{userPublicId}")

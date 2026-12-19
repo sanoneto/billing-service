@@ -14,5 +14,8 @@ import java.util.Map;
 @Configuration
 @ConfigurationProperties(prefix = "stripe")
 public class StripePriceProperties {
+    private java.util.UUID testUserId;
+    private String testPriceId;
+    private String testModule;
     private Map<String, String> prices = new HashMap<>();
 }

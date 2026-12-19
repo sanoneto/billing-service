@@ -50,7 +50,7 @@ spring:
     password: ${SPRING_RABBITMQ_PASSWORD:guest}
 
 stripe:
-  secret-key: ${STRIPE_SECRET_KEY:sk_test_51UfKYjFPTmqheqDBoCl9Rs8GAiORBvO2yZcYe1FOLdqHEPvKmhKRP2rGclQMxgwOWByK7KbkUjhohItSSX3CGUps00YonCIDi5}
-  webhook-secret: ${STRIPE_WEBHOOK_SECRET:whsec_G8fks0xLp74bXvtmjjqipdnEzSodCplm}
+  secret-key: ${STRIPE_SECRET_KEY}
+  webhook-secret: ${STRIPE_WEBHOOK_SECRET}
   success-url: ${URL_FRONT_END:http://localhost:5173}/subscricao/sucesso?session_id={CHECKOUT_SESSION_ID}
   cancel-url: ${URL_FRONT_END:http://localhost:5173}/subscricao/cancelado

@@ -72,18 +72,11 @@ public class BillingServiceImpl implements BillingService {
 
     @Override
     @Transactional
-    public CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request) throws StripeException {
-        String normalizedPlanCode = (request.planCode() != null && !request.planCode().isBlank())
-                ? request.planCode().trim().toUpperCase()
-                : "PROACT_ALL_IN_ONE";
-
-        String rawModuleCode = request.effectiveModuleCode();
-        String moduleCode = (rawModuleCode != null && !rawModuleCode.isBlank())
-                ? rawModuleCode.trim().toUpperCase()
-                : normalizedPlanCode;
-
-        String effectivePriceId = resolveEffectivePriceId(request.priceId(), moduleCode, normalizedPlanCode);
-
+    public CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request, UUID actor) throws StripeException {
+        String normalizedPlanCode = CheckoutPricePolicy.code(request.planCode());
+        String moduleCode = CheckoutPricePolicy.code(request.effectiveModuleCode());
+        String effectivePriceId = CheckoutPricePolicy.authorize(
+                stripePriceProperties, request, actor, normalizedPlanCode, moduleCode);
         List<Subscription> existingSubs = subscriptionRepository.findAllByUserPublicId(request.userPublicId());
 
         String customerId = existingSubs.stream()
@@ -151,28 +144,6 @@ public class BillingServiceImpl implements BillingService {
                 session.getId(), request.username(), normalizedPlanCode, moduleCode, effectivePriceId);
 
         return new CheckoutSessionResponse(session.getId(), session.getUrl());
-    }
-
-    private String resolveEffectivePriceId(String requestedPriceId, String moduleCode, String normalizedPlanCode) {
-        if (requestedPriceId != null && !requestedPriceId.isBlank() && !requestedPriceId.contains("xxxx")) {
-            return requestedPriceId.trim();
-        }
-
-        Map<String, String> configuredPrices = stripePriceProperties.getPrices();
-        if (configuredPrices != null) {
-            for (String key : List.of(moduleCode, normalizedPlanCode)) {
-                String mapped = configuredPrices.get(key);
-                if (mapped != null && !mapped.isBlank() && !mapped.contains("xxxx")) {
-                    log.info("PriceId resolvido via configuração interna para chave={}: {}", key, mapped);
-                    return mapped.trim();
-                }
-            }
-        }
-
-        throw new IllegalArgumentException(
-                "Nenhum priceId válido informado ou configurado para planCode="
-                        + normalizedPlanCode + " / moduleCode=" + moduleCode
-        );
     }
 
     @Override
