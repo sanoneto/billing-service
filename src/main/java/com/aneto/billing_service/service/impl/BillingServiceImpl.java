@@ -9,11 +9,13 @@ import com.aneto.billing_service.dto.response.PaymentHistoryResponse;
 import com.aneto.billing_service.dto.response.SubscriptionResponse;
 import com.aneto.billing_service.enums.PaymentStatus;
 import com.aneto.billing_service.enums.SubscriptionStatus;
+import com.aneto.billing_service.models.DashboardPlan;
 import com.aneto.billing_service.models.PaymentHistory;
 import com.aneto.billing_service.models.Subscription;
 import com.aneto.billing_service.repository.PaymentHistoryRepository;
 import com.aneto.billing_service.repository.SubscriptionRepository;
 import com.aneto.billing_service.service.BillingService;
+import com.aneto.billing_service.service.DashboardBillingService;
 import com.stripe.Stripe;
 import com.stripe.exception.SignatureVerificationException;
 import com.stripe.exception.StripeException;
@@ -49,6 +51,7 @@ public class BillingServiceImpl implements BillingService {
     private final PaymentHistoryRepository paymentHistoryRepository;
     private final RabbitTemplate rabbitTemplate;
     private final StripePriceProperties stripePriceProperties;
+    private final DashboardBillingService dashboardBilling;
 
     @Value("${stripe.secret-key}")
     private String stripeSecretKey;
@@ -72,18 +75,16 @@ public class BillingServiceImpl implements BillingService {
 
     @Override
     @Transactional
-    public CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request) throws StripeException {
-        String normalizedPlanCode = (request.planCode() != null && !request.planCode().isBlank())
-                ? request.planCode().trim().toUpperCase()
-                : "PROACT_ALL_IN_ONE";
-
-        String rawModuleCode = request.effectiveModuleCode();
-        String moduleCode = (rawModuleCode != null && !rawModuleCode.isBlank())
-                ? rawModuleCode.trim().toUpperCase()
-                : normalizedPlanCode;
-
-        String effectivePriceId = resolveEffectivePriceId(request.priceId(), moduleCode, normalizedPlanCode);
-
+    public CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request, UUID actor) throws StripeException {
+        if (DashboardPlan.reserved(request.planCode()) || DashboardPlan.reserved(request.effectiveModuleCode())
+                || dashboardBilling.dashboardPrice(request.priceId())) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN,
+                    "Os planos de Dashboards usam o checkout próprio.");
+        }
+        String normalizedPlanCode = CheckoutPricePolicy.code(request.planCode());
+        String moduleCode = CheckoutPricePolicy.code(request.effectiveModuleCode());
+        String effectivePriceId = CheckoutPricePolicy.authorize(
+                stripePriceProperties, request, actor, normalizedPlanCode, moduleCode);
         List<Subscription> existingSubs = subscriptionRepository.findAllByUserPublicId(request.userPublicId());
 
         String customerId = existingSubs.stream()
@@ -118,7 +119,7 @@ public class BillingServiceImpl implements BillingService {
         sub = subscriptionRepository.save(sub);
         String localSubId = sub.getId() != null ? sub.getId().toString() : "";
 
-        SessionCreateParams params = SessionCreateParams.builder()
+        var checkout = SessionCreateParams.builder()
                 .setMode(SessionCreateParams.Mode.SUBSCRIPTION)
                 .setCustomer(customerId)
                 .setSuccessUrl(successUrl)
@@ -143,36 +144,16 @@ public class BillingServiceImpl implements BillingService {
                                 .setPrice(effectivePriceId)
                                 .setQuantity(1L)
                                 .build()
-                )
-                .build();
+                );
+        if (effectivePriceId.equals(stripePriceProperties.getTestPriceId())) {
+            checkout.setPaymentMethodCollection(SessionCreateParams.PaymentMethodCollection.IF_REQUIRED);
+        }
 
-        Session session = Session.create(params);
+        Session session = Session.create(checkout.build());
         log.info("Sessão Stripe Checkout criada [{}] para utilizador {} (plano={}, módulo={}, priceId={})",
                 session.getId(), request.username(), normalizedPlanCode, moduleCode, effectivePriceId);
 
         return new CheckoutSessionResponse(session.getId(), session.getUrl());
-    }
-
-    private String resolveEffectivePriceId(String requestedPriceId, String moduleCode, String normalizedPlanCode) {
-        if (requestedPriceId != null && !requestedPriceId.isBlank() && !requestedPriceId.contains("xxxx")) {
-            return requestedPriceId.trim();
-        }
-
-        Map<String, String> configuredPrices = stripePriceProperties.getPrices();
-        if (configuredPrices != null) {
-            for (String key : List.of(moduleCode, normalizedPlanCode)) {
-                String mapped = configuredPrices.get(key);
-                if (mapped != null && !mapped.isBlank() && !mapped.contains("xxxx")) {
-                    log.info("PriceId resolvido via configuração interna para chave={}: {}", key, mapped);
-                    return mapped.trim();
-                }
-            }
-        }
-
-        throw new IllegalArgumentException(
-                "Nenhum priceId válido informado ou configurado para planCode="
-                        + normalizedPlanCode + " / moduleCode=" + moduleCode
-        );
     }
 
     @Override
@@ -285,14 +266,25 @@ public class BillingServiceImpl implements BillingService {
             throw new SecurityException("Assinatura Stripe inválida.");
         }
 
+        if (!java.util.Set.of("checkout.session.completed", "invoice.paid", "invoice.payment_failed",
+                "customer.subscription.updated", "customer.subscription.deleted",
+                "customer.subscription.created", "checkout.session.expired").contains(event.getType())) return;
+        if (event.getId() == null || event.getId().isBlank()) throw new IllegalArgumentException("Evento sem ID");
+        if (subscriptionRepository.claimWebhook(event.getId()) == 0) return;
+
         EventDataObjectDeserializer deserializer = event.getDataObjectDeserializer();
         StripeObject stripeObject = deserializer.getObject().orElse(null);
 
         if (stripeObject == null) {
             log.warn("Evento Stripe {} ({}) sem objeto desserializável", event.getId(), event.getType());
-            return;
+            throw new IllegalStateException("Evento Stripe pendente de reconciliação");
         }
 
+        try {
+            if (dashboardBilling.routeSubscriptionEvent(stripeObject)) return;
+        } catch (StripeException error) {
+            throw new IllegalStateException("Falha ao reconciliar o estado Stripe dos Dashboards.", error);
+        }
         switch (event.getType()) {
             case "checkout.session.completed" -> handleCheckoutCompleted(event.getId(), (Session) stripeObject);
             case "invoice.paid" -> handleInvoicePaid(event.getId(), (Invoice) stripeObject);
@@ -322,7 +314,7 @@ public class BillingServiceImpl implements BillingService {
         Subscription targetSub = resolveSubscriptionForCheckout(customerId, subscriptionId, moduleCode, localSubIdStr);
         if (targetSub == null) {
             log.warn("Checkout concluído para customerId {} sem subscrição local correspondente.", customerId);
-            return;
+            throw new IllegalStateException("Evento Stripe pendente de reconciliação");
         }
 
         if (eventId.equals(targetSub.getLastProcessedEventId())) {
@@ -366,7 +358,7 @@ public class BillingServiceImpl implements BillingService {
         Subscription sub = resolveSubscriptionByStripeSubIdOrLatest(customerSubs, invoiceSubId);
         if (sub == null) {
             log.warn("Invoice paga para customerId {} sem subscrição local.", customerId);
-            return;
+            throw new IllegalStateException("Evento Stripe pendente de reconciliação");
         }
 
         BigDecimal amount = invoice.getAmountPaid() != null
@@ -422,83 +414,80 @@ public class BillingServiceImpl implements BillingService {
         List<Subscription> customerSubs = subscriptionRepository.findAllByStripeCustomerId(customerId);
         Subscription sub = resolveSubscriptionByStripeSubIdOrLatest(customerSubs, invoiceSubId);
 
-        if (sub != null) {
-            BigDecimal amount = invoice.getAmountDue() != null
-                    ? BigDecimal.valueOf(invoice.getAmountDue()).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP)
-                    : BigDecimal.ZERO;
+        if (sub == null) throw new IllegalStateException("Subscrição pendente");
+        BigDecimal amount = invoice.getAmountDue() != null
+                ? BigDecimal.valueOf(invoice.getAmountDue()).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP)
+                : BigDecimal.ZERO;
 
-            String currency = invoice.getCurrency() != null ? invoice.getCurrency().toUpperCase() : "EUR";
+        String currency = invoice.getCurrency() != null ? invoice.getCurrency().toUpperCase() : "EUR";
 
-            PaymentHistory history = PaymentHistory.builder()
-                    .subscription(sub)
-                    .userPublicId(sub.getUserPublicId())
-                    .username(sub.getUsername())
-                    .stripeEventId(eventId)
-                    .stripeInvoiceId(invoice.getId())
-                    .planCode(sub.getPlanCode())
-                    .moduleCode(sub.getModuleCode())
-                    .amount(amount)
-                    .currency(currency)
-                    .status(PaymentStatus.FAILED)
-                    .description("Falha no pagamento da subscrição " + sub.getPlanCode())
-                    .hostedInvoiceUrl(invoice.getHostedInvoiceUrl())
-                    .build();
+        PaymentHistory history = PaymentHistory.builder()
+                .subscription(sub)
+                .userPublicId(sub.getUserPublicId())
+                .username(sub.getUsername())
+                .stripeEventId(eventId)
+                .stripeInvoiceId(invoice.getId())
+                .planCode(sub.getPlanCode())
+                .moduleCode(sub.getModuleCode())
+                .amount(amount)
+                .currency(currency)
+                .status(PaymentStatus.FAILED)
+                .description("Falha no pagamento da subscrição " + sub.getPlanCode())
+                .hostedInvoiceUrl(invoice.getHostedInvoiceUrl())
+                .build();
 
-            paymentHistoryRepository.save(history);
+        paymentHistoryRepository.save(history);
 
-            sub.setStatus(SubscriptionStatus.PAST_DUE);
-            sub.setLastProcessedEventId(eventId);
-            subscriptionRepository.save(sub);
+        sub.setStatus(SubscriptionStatus.PAST_DUE);
+        sub.setLastProcessedEventId(eventId);
+        subscriptionRepository.save(sub);
 
-            publishEmail(
-                    sub.getUsername(),
-                    sub.getUserEmail(),
-                    "Falha no Pagamento da Subscrição - ProAct",
-                    "Não foi possível processar o pagamento da sua subscrição. Aceda ao portal para atualizar o método de pagamento."
-            );
-        }
+        publishEmail(
+                sub.getUsername(),
+                sub.getUserEmail(),
+                "Falha no Pagamento da Subscrição - ProAct",
+                "Não foi possível processar o pagamento da sua subscrição. Aceda ao portal para atualizar o método de pagamento."
+        );
     }
 
     @Override
     public void handleSubscriptionUpdated(String eventId, com.stripe.model.Subscription stripeSub) {
-        subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).ifPresent(sub -> {
-            if (eventId.equals(sub.getLastProcessedEventId())) {
-                return;
-            }
+        Subscription sub = subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).orElseThrow();
+        if (eventId.equals(sub.getLastProcessedEventId())) {
+            return;
+        }
 
-            SubscriptionStatus mapped = mapStatus(stripeSub.getStatus());
-            sub.setStatus(mapped);
-            applyPeriodFromStripeModel(sub, stripeSub);
+        SubscriptionStatus mapped = mapStatus(stripeSub.getStatus());
+        sub.setStatus(mapped);
+        applyPeriodFromStripeModel(sub, stripeSub);
 
-            sub.setLastProcessedEventId(eventId);
-            subscriptionRepository.save(sub);
+        sub.setLastProcessedEventId(eventId);
+        subscriptionRepository.save(sub);
 
-            boolean active = isActiveStatus(sub);
-            publishModuleAccessEvent(sub, active);
-        });
+        boolean active = isActiveStatus(sub);
+        publishModuleAccessEvent(sub, active);
     }
 
     @Override
     public void handleSubscriptionDeleted(String eventId, com.stripe.model.Subscription stripeSub) {
-        subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).ifPresent(sub -> {
-            if (eventId.equals(sub.getLastProcessedEventId())) {
-                return;
-            }
+        Subscription sub = subscriptionRepository.findByStripeSubscriptionId(stripeSub.getId()).orElseThrow();
+        if (eventId.equals(sub.getLastProcessedEventId())) {
+            return;
+        }
 
-            sub.setStatus(SubscriptionStatus.CANCELED);
-            sub.setCancelAtPeriodEnd(false);
-            sub.setLastProcessedEventId(eventId);
-            subscriptionRepository.save(sub);
+        sub.setStatus(SubscriptionStatus.CANCELED);
+        sub.setCancelAtPeriodEnd(false);
+        sub.setLastProcessedEventId(eventId);
+        subscriptionRepository.save(sub);
 
-            publishModuleAccessEvent(sub, false);
+        publishModuleAccessEvent(sub, false);
 
-            publishEmail(
-                    sub.getUsername(),
-                    sub.getUserEmail(),
-                    "Subscrição Cancelada - ProAct",
-                    "A sua subscrição foi cancelada. Pode reativar um plano a qualquer momento."
-            );
-        });
+        publishEmail(
+                sub.getUsername(),
+                sub.getUserEmail(),
+                "Subscrição Cancelada - ProAct",
+                "A sua subscrição foi cancelada. Pode reativar um plano a qualquer momento."
+        );
     }
 
     private void syncPeriodFromStripeSubscription(Subscription localSub, String stripeSubscriptionId) {
@@ -644,12 +633,24 @@ public class BillingServiceImpl implements BillingService {
 
     @Override
     @Transactional
-    public SubscriptionResponse confirmCheckoutSession(String sessionId) throws StripeException {
+    public SubscriptionResponse confirmCheckoutSession(String sessionId, UUID actor) throws StripeException {
         if (sessionId == null || sessionId.isBlank()) {
             throw new IllegalArgumentException("sessionId é obrigatório.");
         }
 
         Session session = Session.retrieve(sessionId);
+        if (dashboardBilling.dashboardSession(session)) {
+            throw new org.springframework.security.access.AccessDeniedException("Sessão de checkout incompatível.");
+        }
+        Map<String, String> metadata = session.getMetadata();
+        String userPublicIdStr = metadata != null
+                ? firstNonBlank(metadata.get("userPublicId"), session.getClientReferenceId())
+                : session.getClientReferenceId();
+
+        if (!actor.toString().equals(userPublicIdStr)
+                || (session.getClientReferenceId() != null && !actor.toString().equals(session.getClientReferenceId()))) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN);
+        }
         String paymentStatus = session.getPaymentStatus();
 
         if ("paid".equalsIgnoreCase(paymentStatus) || "no_payment_required".equalsIgnoreCase(paymentStatus)) {
@@ -657,16 +658,7 @@ public class BillingServiceImpl implements BillingService {
             handleCheckoutCompleted(syntheticEventId, session);
         }
 
-        Map<String, String> metadata = session.getMetadata();
-        String userPublicIdStr = metadata != null
-                ? firstNonBlank(metadata.get("userPublicId"), session.getClientReferenceId())
-                : session.getClientReferenceId();
-
-        if (userPublicIdStr != null && !userPublicIdStr.isBlank()) {
-            return getSubscriptionByUserPublicId(UUID.fromString(userPublicIdStr.trim()));
-        }
-
-        throw new IllegalStateException("Não foi possível identificar o userPublicId na sessão " + sessionId);
+        return getSubscriptionByUserPublicId(actor);
     }
 
     private String firstNonBlank(String... values) {

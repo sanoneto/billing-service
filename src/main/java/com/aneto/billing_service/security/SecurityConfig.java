@@ -13,14 +13,15 @@ import org.springframework.security.web.SecurityFilterChain;
 public class SecurityConfig {
 
     @Bean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    public SecurityFilterChain securityFilterChain(HttpSecurity http, GatewayAuthFilter sessions) throws Exception {
         http
                 .csrf(AbstractHttpConfigurer::disable)
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .addFilterBefore(sessions, org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter.class)
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/api/v1/billing/webhook").permitAll()
                         .requestMatchers("/actuator/health").permitAll()
-                        .anyRequest().permitAll() // Ajusta para authenticated() quando adicionares o filtro JWT local
+                        .anyRequest().authenticated()
                 );
 
         return http.build();

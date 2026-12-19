@@ -14,7 +14,7 @@ import java.util.UUID;
 
 public interface BillingService {
 
-    CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request) throws StripeException;
+    CheckoutSessionResponse createCheckoutSession(CreateCheckoutRequest request, UUID actor) throws StripeException;
 
     String createCustomerPortalUrl(UUID userPublicId) throws StripeException;
 
@@ -42,5 +42,5 @@ public interface BillingService {
 
     void handleSubscriptionDeleted(String eventId, Subscription stripeSub);
 
-    SubscriptionResponse confirmCheckoutSession(String sessionId) throws StripeException;
+    SubscriptionResponse confirmCheckoutSession(String sessionId, UUID actor) throws StripeException;
 }
